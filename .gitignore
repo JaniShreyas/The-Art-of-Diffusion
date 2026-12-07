@@ -17,6 +17,7 @@ data/
 mlruns/
 mlartifacts/
 mlflow.db*
+colab_runs/
 
 # Hydra
 outputs/
