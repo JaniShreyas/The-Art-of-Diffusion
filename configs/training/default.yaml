@@ -1,9 +1,20 @@
 epochs: 200
 lr: 2.0e-4
+betas: [0.9, 0.999]
+weight_decay: 1.0e-6
+warmup_epochs: 0
+grad_clip_norm: null
 ema_decay: 0.999  # Set to 0 if you don't want EMA model
 validate_every_n_epochs: 50
 accumulation_steps: 1   # For now the batch size is in the dataset config, I'll eventually get it here :)
 
-# Will only be used when training diffusion models
+# Conditioning & performance (opt-in; defaults keep unconditional FP32 runs identical)
+class_conditional: false
+label_dropout: 0.0
+mixed_precision: "no"   # "no" | "bf16" | "fp16"
+compile_model: false
+
+# Will only be used when training diffusion models (set every_n to 0 to disable inline FID)
 calculate_fid_every_n_epochs: 100
 fid_num_images: 10000
+skip_final_fid: false

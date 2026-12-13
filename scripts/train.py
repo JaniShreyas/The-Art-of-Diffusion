@@ -1,3 +1,4 @@
+import math
 import os
 import mlflow.artifacts
 import torch
@@ -94,8 +95,32 @@ def main(config: DictConfig):
     # Setup model
     model = get_model(config=config).to(config.device)
 
-    # Setup optimizer
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config.training.lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=1e-6)
+    # Setup optimizer (supports ImageNet parity betas=(0.9, 0.95), weight_decay=0.0)
+    betas = tuple(float(b) for b in config.training.get("betas", (0.9, 0.999)))
+    weight_decay = float(config.training.get("weight_decay", 1e-6))
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config.training.lr,
+        betas=betas,
+        eps=1e-8,
+        weight_decay=weight_decay,
+    )
+
+    # Optional step-based linear LR warmup (matches LakonLab warmup_epochs=5, warmup_ratio=1e-8)
+    warmup_epochs = float(config.training.get("warmup_epochs", 0))
+    accumulation_steps = int(config.training.get("accumulation_steps", 1))
+    scheduler = None
+    if warmup_epochs > 0:
+        steps_per_epoch = math.ceil(len(train_dataloader) / max(1, accumulation_steps))
+        warmup_steps = max(1, int(warmup_epochs * steps_per_epoch))
+        warmup_ratio = float(config.training.get("warmup_ratio", 1e-8))
+
+        def _warmup_lambda(step: int) -> float:
+            if step >= warmup_steps:
+                return 1.0
+            return warmup_ratio + (1.0 - warmup_ratio) * (step / warmup_steps)
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_warmup_lambda)
 
     ema_state_dict = None
 
@@ -104,7 +129,8 @@ def main(config: DictConfig):
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         ema_state_dict = checkpoint["ema_model_state_dict"]
-
+        if scheduler is not None and "scheduler_state_dict" in checkpoint:
+            scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
 
     # Instantiate and run the trainer
     trainer = Trainer(
@@ -117,6 +143,7 @@ def main(config: DictConfig):
         config=config,
         start_epoch=start_epoch,
         ema_state_dict=ema_state_dict,
+        scheduler=scheduler,
     )
 
     trainer.train()

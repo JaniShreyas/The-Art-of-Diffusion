@@ -1,0 +1,9 @@
+name: imagenet256
+data_root: datasets/imagenet
+image_size: 256
+num_classes: 1000
+batch_size: 128
+num_workers: 8
+pin_memory: true
+persistent_workers: true
+download: false

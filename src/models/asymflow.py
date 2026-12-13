@@ -5,6 +5,7 @@ import torch.nn as nn
 from tqdm import tqdm
 
 from src.data.config import DataConfig
+from src.models.utils.conditioning import apply_cfg, drop_labels
 from src.models.utils.pca_basis import patchify, unpatchify
 
 
@@ -57,6 +58,9 @@ class AsymFlowModel(nn.Module):
         self.t_eps = float(asym_cfg.get("t_eps", 1e-4))
         self.train_t_min = float(asym_cfg.get("train_t_min", 0.05))
         self.sample_t_min = float(asym_cfg.get("sample_t_min", 0.04))
+
+        self.num_classes = int(getattr(backbone, "num_classes", 1))
+        self.label_dropout = float(config.training.get("label_dropout", 0.0))
 
         if asym_cfg.get("init_jit_bottleneck", True) and self.rank > 0:
             self._init_jit_bottleneck()
@@ -125,7 +129,16 @@ class AsymFlowModel(nn.Module):
         z = torch.randn(batch_size, device=device) * self.p_std + self.p_mean
         return torch.sigmoid(z).clamp(min=self.t_eps, max=1.0)
 
-    def forward(self, x: torch.Tensor, **kwargs) -> dict[str, torch.Tensor]:
+    def _call_backbone(
+        self, x_t: torch.Tensor, t_scaled: torch.Tensor, labels: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if labels is not None:
+            return self.backbone(x_t, t_scaled, y=labels)
+        return self.backbone(x_t, t_scaled)
+
+    def forward(
+        self, x: torch.Tensor, labels: torch.Tensor | None = None, **kwargs
+    ) -> dict[str, torch.Tensor]:
         b = x.shape[0]
         device = x.device
 
@@ -136,7 +149,8 @@ class AsymFlowModel(nn.Module):
         x_t = (1.0 - t_view) * x + t_view * eps
         u_true = eps - x
 
-        u_a_pred = self.backbone(x_t, t * self.time_scale)
+        y = drop_labels(labels, self.num_classes, self.label_dropout, self.training)
+        u_a_pred = self._call_backbone(x_t, t * self.time_scale, labels=y)
 
         # Unbiased orthogonal loss decomposition in float32:
         #   ||P(u_A_hat - u)||^2 + ||(I - P)(u_A_hat + x_0) / max(t, train_t_min)||^2
@@ -157,19 +171,51 @@ class AsymFlowModel(nn.Module):
         }
 
     @torch.no_grad()
-    def _get_velocity(self, x_t: torch.Tensor, t_tensor: torch.Tensor) -> torch.Tensor:
-        u_a_pred = self.backbone(x_t, t_tensor * self.time_scale)
+    def _get_velocity(
+        self, x_t: torch.Tensor, t_tensor: torch.Tensor, labels: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        u_a_pred = self._call_backbone(x_t, t_tensor * self.time_scale, labels=labels)
         return self._recover_velocity(u_a_pred, x_t, t_tensor, t_min=self.sample_t_min)
 
     @torch.no_grad()
-    def sample(self, num_images: int, image_size: int, get_stats, device="cuda", **kwargs) -> torch.Tensor:
+    def sample(
+        self,
+        num_images: int,
+        image_size: int,
+        get_stats,
+        device="cuda",
+        labels: torch.Tensor | None = None,
+        guidance_scale: float | None = None,
+        guidance_interval: tuple[float, float] | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
         num_steps = int(self.config.sampling.solver_num_steps)
         method = str(self.config.sampling.get("method", "heun")).lower()
         if method not in ("heun", "euler"):
             raise ValueError(f"Unsupported sampling method '{method}'. Expected 'heun' or 'euler'.")
 
+        if guidance_scale is None:
+            guidance_scale = float(self.config.sampling.get("guidance_scale", 1.0))
+        if guidance_interval is None:
+            raw_interval = self.config.sampling.get("guidance_interval", (0.0, 1.0))
+            guidance_interval = (float(raw_interval[0]), float(raw_interval[1]))
+
+        if labels is not None:
+            labels = labels.to(device=device, dtype=torch.long)
+
         x_t = torch.randn(num_images, self.in_channels, image_size, image_size, device=device)
         timesteps = torch.linspace(1.0, 0.0, num_steps + 1, device=device)
+
+        def guided_velocity(x_in: torch.Tensor, t_in: torch.Tensor) -> torch.Tensor:
+            return apply_cfg(
+                self._get_velocity,
+                x_in,
+                t_in,
+                labels=labels,
+                null_label=self.num_classes,
+                guidance_scale=guidance_scale,
+                guidance_interval=guidance_interval,
+            )
 
         for i in tqdm(range(num_steps), desc=f"AsymFlow {method.capitalize()} ({num_steps} steps)"):
             t_curr = timesteps[i]
@@ -180,14 +226,14 @@ class AsymFlowModel(nn.Module):
 
             # Use Euler on the final step so we never evaluate at t = 0.
             if method == "heun" and i < num_steps - 1:
-                u_curr = self._get_velocity(x_t, t_tensor)
+                u_curr = guided_velocity(x_t, t_tensor)
                 x_euler = x_t + dt * u_curr
                 t_next_tensor = torch.full((num_images,), t_next, device=device)
-                u_next = self._get_velocity(x_euler, t_next_tensor)
+                u_next = guided_velocity(x_euler, t_next_tensor)
                 u_pred = 0.5 * (u_curr + u_next)
                 x_t = x_t + dt * u_pred
             else:
-                u_pred = self._get_velocity(x_t, t_tensor)
+                u_pred = guided_velocity(x_t, t_tensor)
                 x_t = x_t + dt * u_pred
 
         mean, std = get_stats(DataConfig(**self.config.dataset))

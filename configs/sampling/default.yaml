@@ -2,3 +2,5 @@ num_images: 16
 sample_every_n_epochs: 10
 solver_num_steps: 10
 method: "heun"
+guidance_scale: 1.0
+guidance_interval: [0.0, 1.0]

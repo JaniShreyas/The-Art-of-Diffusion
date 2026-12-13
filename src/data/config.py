@@ -14,6 +14,7 @@ class DataConfig:
     shuffle_train: bool = True
     seed: Optional[int] = None
     image_size: Optional[tuple[int, int]] = None
+    num_classes: Optional[int] = None
     transform: Optional[T.Compose] = None
 
     def copy_with(self, **kw):

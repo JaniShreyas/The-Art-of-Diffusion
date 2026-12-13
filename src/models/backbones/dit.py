@@ -419,7 +419,8 @@ class DiT(nn.Module):
         self, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor | None = None
     ) -> torch.Tensor:
         if y is None:
-            y = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
+            default_label = self.num_classes if self.num_classes > 1 else 0
+            y = torch.full((x.shape[0],), default_label, dtype=torch.long, device=x.device)
 
         c = self.t_embedder(t) + self.y_embedder(y)
         x = self.x_embedder(x)
